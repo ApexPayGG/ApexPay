@@ -130,6 +130,183 @@ describe("validateRefundEligibility", () => {
   });
 });
 
+describe("RefundService.createRefund — cap pod blokadą charge", () => {
+  const charge: MarketplaceCharge = {
+    id: "ch_cap",
+    debitUserId: "payer",
+    integratorUserId: "int1",
+    amountCents: 1000n,
+    currency: "PLN",
+    idempotencyKey: "charge-ik",
+    fraudCheckId: null,
+    createdAt: new Date(),
+  };
+
+  function redisOk() {
+    return {
+      set: vi.fn().mockResolvedValue("OK"),
+      del: vi.fn().mockResolvedValue(1),
+    };
+  }
+
+  beforeEach(() => {
+    vi.stubEnv("APEXPAY_PLATFORM_USER_ID", "plat_1");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("nie księguje drugiego pełnego zwrotu, gdy suma w transakcji już pokrywa charge", async () => {
+    const walletUpdate = vi.fn();
+    const tx = {
+      $executeRaw: vi.fn().mockResolvedValue(1),
+      refund: {
+        aggregate: vi.fn().mockResolvedValue({ _sum: { amount: 1000n } }),
+      },
+      wallet: {
+        findUnique: vi.fn(),
+        update: walletUpdate,
+      },
+    };
+    const prisma = {
+      marketplaceCharge: {
+        findUnique: vi.fn().mockResolvedValue(charge),
+      },
+      transaction: {
+        findMany: vi.fn().mockResolvedValue([
+          { referenceId: "mkt:ch_cap:credit:platform", amount: 1000n },
+        ]),
+      },
+      refund: {
+        aggregate: vi.fn().mockResolvedValue({ _sum: { amount: null } }),
+      },
+      $transaction: vi.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
+    };
+    const redis = redisOk();
+    const service = new RefundService(prisma as unknown as PrismaClient);
+
+    await expect(
+      service.createRefund({
+        redis: redis as never,
+        integratorUserId: "int1",
+        chargeId: "ch_cap",
+        amount: 1000n,
+        coveredBy: RefundCoveredBy.PLATFORM,
+        idempotencyKey: "refund-b",
+        initiatedBy: "int1",
+      }),
+    ).rejects.toBeInstanceOf(ChargeAlreadyFullyRefundedError);
+
+    expect(tx.$executeRaw).toHaveBeenCalled();
+    expect(tx.refund.aggregate).toHaveBeenCalled();
+    expect(walletUpdate).not.toHaveBeenCalled();
+    expect(redis.del).toHaveBeenCalled();
+  });
+
+  it("nie księguje zwrotu, gdy suma w transakcji przekroczyłaby charge", async () => {
+    const walletUpdate = vi.fn();
+    const tx = {
+      $executeRaw: vi.fn().mockResolvedValue(1),
+      refund: {
+        aggregate: vi.fn().mockResolvedValue({ _sum: { amount: 600n } }),
+      },
+      wallet: { update: walletUpdate },
+    };
+    const prisma = {
+      marketplaceCharge: {
+        findUnique: vi.fn().mockResolvedValue(charge),
+      },
+      transaction: {
+        findMany: vi.fn().mockResolvedValue([
+          { referenceId: "mkt:ch_cap:credit:platform", amount: 1000n },
+        ]),
+      },
+      refund: {
+        aggregate: vi.fn().mockResolvedValue({ _sum: { amount: null } }),
+      },
+      $transaction: vi.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
+    };
+    const service = new RefundService(prisma as unknown as PrismaClient);
+
+    await expect(
+      service.createRefund({
+        redis: redisOk() as never,
+        integratorUserId: "int1",
+        chargeId: "ch_cap",
+        amount: 500n,
+        coveredBy: RefundCoveredBy.PLATFORM,
+        idempotencyKey: "refund-partial",
+        initiatedBy: "int1",
+      }),
+    ).rejects.toBeInstanceOf(RefundAmountExceededError);
+
+    expect(walletUpdate).not.toHaveBeenCalled();
+  });
+
+  it("księguje zwrot, gdy suma w transakcji mieści się w kwocie charge", async () => {
+    const walletUpdate = vi.fn().mockResolvedValue({});
+    const txCreate = vi.fn().mockResolvedValue({});
+    const refundCreate = vi.fn().mockImplementation(async ({ data }: { data: { id: string } }) => ({
+      id: data.id,
+      chargeId: charge.id,
+      amount: 400n,
+      currency: "PLN",
+      status: "SUCCEEDED",
+      coveredBy: RefundCoveredBy.PLATFORM,
+      reason: null,
+      initiatedBy: "int1",
+      idempotencyKey: "refund-ok",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }));
+    const tx = {
+      $executeRaw: vi.fn().mockResolvedValue(1),
+      refund: {
+        aggregate: vi.fn().mockResolvedValue({ _sum: { amount: 0n } }),
+        create: refundCreate,
+      },
+      wallet: {
+        findUnique: vi.fn().mockResolvedValue({ id: "wal_1" }),
+        update: walletUpdate,
+      },
+      transaction: { create: txCreate },
+      webhookOutbox: { create: vi.fn().mockResolvedValue({ id: "wo_1" }) },
+    };
+    const prisma = {
+      marketplaceCharge: {
+        findUnique: vi.fn().mockResolvedValue(charge),
+      },
+      transaction: {
+        findMany: vi.fn().mockResolvedValue([
+          { referenceId: "mkt:ch_cap:credit:platform", amount: 1000n },
+        ]),
+      },
+      refund: {
+        aggregate: vi.fn().mockResolvedValue({ _sum: { amount: null } }),
+      },
+      $transaction: vi.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
+    };
+    const service = new RefundService(prisma as unknown as PrismaClient);
+
+    const result = await service.createRefund({
+      redis: redisOk() as never,
+      integratorUserId: "int1",
+      chargeId: "ch_cap",
+      amount: 400n,
+      coveredBy: RefundCoveredBy.PLATFORM,
+      idempotencyKey: "refund-ok",
+      initiatedBy: "int1",
+    });
+
+    expect(result.refund.amount).toBe(400n);
+    expect(walletUpdate).toHaveBeenCalledWith({
+      where: { id: "wal_1" },
+      data: { balance: { increment: 400n } },
+    });
+  });
+});
+
 describe("RefundService.createRefund — idempotencja Redis", () => {
   it("gdy SET NX nie ustawi klucza → IdempotencyConflictError (bez del Redis)", async () => {
     const redis = {
