@@ -371,6 +371,21 @@ export class RefundService {
 
       const out = await this.prisma.$transaction(
         async (tx) => {
+          await tx.$executeRaw(
+            Prisma.sql`SELECT id FROM "marketplace_charges" WHERE id = ${charge.id} FOR UPDATE`,
+          );
+          const lockedSum = await tx.refund.aggregate({
+            where: { chargeId: charge.id, status: RefundStatus.SUCCEEDED },
+            _sum: { amount: true },
+          });
+          const alreadyRefunded = lockedSum._sum.amount ?? 0n;
+          if (alreadyRefunded >= charge.amountCents) {
+            throw new ChargeAlreadyFullyRefundedError();
+          }
+          if (alreadyRefunded + params.amount > charge.amountCents) {
+            throw new RefundAmountExceededError();
+          }
+
           const refundId = randomUUID();
           const platformUserId = getMarketplacePlatformUserId();
 
